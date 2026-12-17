@@ -1,0 +1,73 @@
+using 魔力脚本;
+using static 魔力脚本.BountyStage;
+
+int passed = 0;
+void Check(string name, bool ok)
+{
+    if (!ok) throw new Exception(name);
+    Console.WriteLine($"PASS {++passed}: {name}");
+}
+Task<bool> Run(IBountyPort port, BountyStage? single = null, int ms = 2000) =>
+    BountyFlow.RunAsync(port, single, _ => {}, default, TimeSpan.FromMilliseconds(ms), TimeSpan.FromMilliseconds(3));
+
+foreach (var start in new[] { Accept, Track, Waiting, Deliver, Done })
+{
+    var demo = new BountyDemo(start);
+    Check($"resume {start}", await Run(demo) && demo.Observe() == Done);
+}
+foreach (var (start, next) in new[] { (Accept, Track), (Track, Waiting), (Deliver, Done) })
+{
+    var demo = new BountyDemo(start);
+    Check($"single {start}", await Run(demo, start) && demo.Observe() == next);
+    var wrong = new Probe(next);
+    Check($"mismatch {start}", !await Run(wrong, start) && wrong.Clicks.Count == 0);
+    var stuck = new Probe(start);
+    Check($"timeout {start}", !await Run(stuck, start, 250) && stuck.Clicks.SequenceEqual([start]));
+}
+var round = new Probe(Accept, Accept, Accept, Track, Track, Waiting, Waiting, Deliver, Deliver, Deliver, Done, Done, Accept);
+Check("one round only", await Run(round) && round.Reads == 12 && round.Clicks.SequenceEqual([Accept, Track, Deliver]));
+foreach (BountyStage[] frames in new BountyStage[][] {
+    [Unknown], [(BountyStage)99], [Accept, Unknown], [Deliver, Track], [Done, Unknown], [Waiting, Waiting, Track] })
+{
+    var port = new Probe(frames);
+    Check(string.Join(',', frames), !await Run(port) && port.Clicks.Count == 0);
+}
+var skipped = new Probe(Accept, Accept, Deliver, Deliver);
+Check("skipped track", !await Run(skipped) && skipped.Clicks.SequenceEqual([Accept]));
+var reset = new Probe(Deliver, Deliver, Accept, Accept);
+Check("no done", !await Run(reset) && reset.Clicks.SequenceEqual([Deliver]));
+var rejected = new Probe(Track, Track, Waiting, Waiting) { Reject = true };
+Check("click rejected", !await Run(rejected, Track) && rejected.Clicks.SequenceEqual([Track]));
+var wait = new Probe(Waiting);
+Check("waiting timeout", !await Run(wait, null, 150) && wait.Clicks.Count == 0);
+foreach (var pre in new[] { true, false })
+{
+    using var cts = new CancellationTokenSource();
+    var port = new Probe(Accept);
+    if (pre) cts.Cancel();
+    try
+    {
+        await BountyFlow.RunAsync(port, null, _ => cts.Cancel(), cts.Token);
+        throw new Exception("cancellation ignored");
+    }
+    catch (OperationCanceledException ex) when (ex.CancellationToken == cts.Token)
+    {
+        Check(pre ? "cancel before start" : "cancel before click", port.Clicks.Count == 0 && port.Reads == (pre ? 0 : 2));
+    }
+}
+Console.WriteLine($"TOTAL PASS: {passed}");
+
+sealed class Probe(params BountyStage[] frames) : IBountyPort
+{
+    public int Reads { get; private set; }
+    public List<BountyStage> Clicks { get; } = [];
+    public bool Reject { get; init; }
+    public BountyStage Observe() => frames[Math.Min(Reads++, frames.Length - 1)];
+    public bool TryClick(BountyStage expected)
+    {
+        if (Reads < 2 || frames[Math.Min(Reads - 2, frames.Length - 1)] != expected ||
+            frames[Math.Min(Reads - 1, frames.Length - 1)] != expected) throw new Exception("unstable click");
+        Clicks.Add(expected);
+        return !Reject;
+    }
+}

@@ -1,0 +1,8 @@
+{"accountId":"demo-A","serverId":"s1","characterId":"hero-1","revision":1,"kind":"snapshot","name":"青禾","level":18,"hp":320,"maxHp":320,"mp":90,"maxMp":100,"mapId":35,"x":2460,"y":1092,"items":[{"id":"potion","count":3}],"quests":[{"id":"patrol","progress":0,"required":2}],"battle":null}
+{"accountId":"demo-B","serverId":"s1","characterId":"hero-1","revision":1,"kind":"snapshot","name":"松风","level":22,"hp":400,"maxHp":420,"mp":160,"maxMp":160,"mapId":9,"x":1500,"y":1500,"items":[{"id":"herb","count":1}],"quests":[{"id":"gather","progress":1,"required":3}],"battle":null}
+{"accountId":"demo-A","serverId":"s2","characterId":"hero-2","revision":1,"kind":"snapshot","name":"白露","level":12,"hp":215,"maxHp":215,"mp":80,"maxMp":80,"mapId":31,"x":1566,"y":594,"items":[],"quests":[],"battle":null}
+{"accountId":"demo-A","serverId":"s1","characterId":"hero-1","revision":2,"kind":"delta","hp":242,"mp":75,"battle":{"active":true,"round":1}}
+{"accountId":"demo-B","serverId":"s1","characterId":"hero-1","revision":2,"kind":"delta","items":[{"id":"herb","count":2}],"quests":[{"id":"gather","progress":2,"required":3}]}
+{"accountId":"demo-A","serverId":"s2","characterId":"hero-2","revision":2,"kind":"delta","x":3380,"y":1068,"mp":68}
+{"accountId":"demo-A","serverId":"s1","characterId":"hero-1","revision":3,"kind":"delta","hp":300,"items":[{"id":"potion","count":2}],"quests":[{"id":"patrol","progress":1,"required":2}],"battle":null}
+{"accountId":"demo-B","serverId":"s1","characterId":"hero-1","revision":3,"kind":"delta","items":[{"id":"herb","count":3}],"quests":[{"id":"gather","progress":3,"required":3}]}

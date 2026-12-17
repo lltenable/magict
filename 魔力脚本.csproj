@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="Form1.Replay.resx" ManifestResourceName="$(RootNamespace).Form1.Replay" />
+    <EmbeddedResource Update="Form1.Profiles.resx" ManifestResourceName="$(RootNamespace).Form1.Profiles" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="单角色悬赏.cmd" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Runtime/master.mts;Runtime/state.mts;Runtime/catalog.mts;Runtime/navigation.mts;Runtime/demo.jsonl;Runtime/linked.jsonl"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Data/CreatureCatalog.json;Data/QuestCatalog.json;Data/TableIndex.json;Data/LevelCatalog.json;Data/GoodsCatalog.json;Data/SkillCatalog.json;Data/PlaceCatalog.json"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
