@@ -30,7 +30,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `bounty_0172.py` | 0.17.2 适配宿主：复用 `bounty_host.BountyRunner` 的全部门控/尝试记录；只替换 JS 模板路径。CLI：`--pid <PID> status / deliver --qid Q / finish --qid Q / walk --x X --y Y / read-npc --npc-id N`。 |
+| `bounty_0172.py` | 0.17.2 适配宿主：复用 `bounty_host.BountyRunner` 的全部门控/尝试记录；只替换 JS 模板路径。新增免费传送：`Teleport0172`、`parse_ma_link`（客户端 `[@MA|mapId|名字]` 形式）、`Frida0172` 把 `op=transport` 路由到传送模板、`deliver-any` 可跨图交付。CLI：`--pid <PID> status / deliver --qid Q / deliver-any --qid Q / finish --qid Q / walk --x X --y Y / read-npc --npc-id N / teleport --link '[@MA|9|东玄城]' 或 --map 9`。 |
+| `js/moli_q0172_transport.js` | 0.17.2 免费传送模板（约 3.3KB 纯 ASCII）：经活动世界界面的 `links.transport.env` 只走官方免费分支 `Core.useTransport(mapId, false)` → `net.notify('useTransport',[mapId,false])`；只有背包存在定时逍遥游道具（如 1363 逍遥游(30天)）才发送，否则拒绝 `no_free_timed_pass`；拒绝公会图(49)/同图/副本/队长带团/忙碌/地图不一致。绝不调用 `useItemGold`。 |
 | `deliver_0172_batch.py` | 在**一个持久会话**里按顺序交付多条可交悬赏；每条都走完整 `deliver` 门控，提交间隔由 runner 的 `submit_gap_min/max` 随机抽样（默认 2–3 秒）；任一条非成功立即停，绝不自动重发。 |
 | `js/moli_q0172_runtime.js` | 0.17.2 版 `observe/npc(read)/move` 模板（纯 ASCII；用 `ScreenManager.active` getter 捕获活动世界界面）。 |
 | `js/moli_q0172_finish.js` | 0.17.2 版官方交付模板：`op=questfinish`，只临时包装 `q.onFinishQuest` 抓 raw 回执并转发原回调，不碰共享 `net.call`。 |
@@ -50,6 +51,10 @@ D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_0172.py -
 D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_0172.py --pid <PID> deliver --qid <QID> --max-wait 40 --npc-distance 150
 # 在同一个持久会话里连续交付多条（由 runner 随机 2–3 秒节流）
 D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/deliver_0172_batch.py <PID> "1417,1418,..." <日志路径.json>
+# 免费传送：客户端地图链接形式（内部 MapTransport → 免费 useTransport(mapId,false)，有定时逍遥游才发，绝不花金币）
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_0172.py --pid <PID> teleport --link '[@MA|9|东玄城]' --teleport-wait 10
+# 跨图交付：目标 NPC 在别的地图时先免费传送，再走原同图 deliver
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_0172.py --pid <PID> deliver-any --qid <QID> --max-wait 40
 # 离线回归
 cd D:/Git/11/magict/tools/bounty_runtime_0172/tests
 D:/python/python.exe -m unittest discover -s . -p 'test_*.py'
