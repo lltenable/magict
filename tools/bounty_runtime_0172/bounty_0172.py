@@ -29,6 +29,8 @@ import bounty_host as bh
 RT = HERE / "js" / "moli_q0172_runtime.js"
 FIN = HERE / "js" / "moli_q0172_finish.js"
 TRANS = HERE / "js" / "moli_q0172_transport.js"
+BOARD = HERE / "js" / "moli_q0172_board.js"
+AUTOSTART = HERE / "js" / "moli_q0172_autostart.js"
 REAL_RUNS = Path(r"D:/harness工作区/bounty-eb59/runs")
 
 MA_RE = re.compile(r"^\[@MA\|(\d+)\|([^\]|]+)(?:\|[^\]|]*)*\]$")
@@ -102,6 +104,10 @@ class Frida0172(bh.FridaTransport):
     def invoke(self, cmd, poll_timeout=10.0, allow_pending=False):
         if cmd.get("op") == "transport":
             return self._invoke_with_template(TRANS, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
+        if cmd.get("op") in ("cbinit", "cbtake"):
+            return self._invoke_with_template(BOARD, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
+        if cmd.get("op") == "autostart":
+            return self._invoke_with_template(AUTOSTART, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
         return super().invoke(cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
 
     def _invoke_with_template(self, template_path, cmd, poll_timeout=10.0, allow_pending=False):
@@ -155,6 +161,56 @@ def deliver_any(r, qid, max_wait=40.0, poll_interval=0.5, npc_distance=150.0, re
     if tp is not None:
         res = dict(res); res["teleport"] = tp
     return res
+
+
+def enable_auto(runner, poll_timeout=5.0):
+    """Turn on the user's built-in auto battle via the official g.auto.startAuto().
+
+    Single official call through op="autostart". The JS method returns undefined, so
+    success is judged only by the immediate re-read: auto===true. Never raises; never
+    touches other fields (shown/played/defend*/game.ui) and never stops the auto.
+
+    Returns {"ok", "called", "attempted", "outcome", "auto", "autoKnown", "autoShown",
+             "autoPlayed", "inBattle", "mapId", ...}. ok True only when auto is confirmed
+    true after the call (or was already on).
+    """
+    out = {"ok": False, "called": False, "attempted": False, "phase": "enable_auto",
+           "outcome": "not_started", "auto": None, "autoKnown": None,
+           "autoShown": None, "autoPlayed": None, "inBattle": None, "mapId": None}
+    tr = getattr(runner, "transport", None)
+    invoke = getattr(tr, "invoke", None)
+    if not callable(invoke):
+        out["outcome"] = "no_transport"
+        return out
+    out["attempted"] = True
+    try:
+        v = invoke({"op": "autostart"}, poll_timeout=poll_timeout)
+    except Exception as exc:
+        out.update({"outcome": "transport_error", "reason": "%s:%s" % (type(exc).__name__, str(exc)[:160])})
+        return out
+    out["raw"] = v if isinstance(v, dict) else None
+    if not isinstance(v, dict):
+        out["outcome"] = "bad_result"
+        return out
+    for k in ("auto", "autoKnown", "autoShown", "autoPlayed", "inBattle", "mapId"):
+        if k in v:
+            out[k] = v.get(k)
+    s = v.get("s")
+    out["s"] = s if isinstance(s, str) else None
+    if s == "called":
+        out["called"] = True
+        if v.get("after") is True and v.get("auto") is True:
+            out.update({"ok": True, "outcome": "auto_enabled", "auto": True, "autoKnown": True})
+        else:
+            out.update({"ok": False, "outcome": "still_off",
+                        "reason": "official_startAuto_called_but_auto_not_true"})
+        return out
+    if s == "already_on":
+        out.update({"ok": True, "called": False, "outcome": "already_on", "auto": True, "autoKnown": True})
+        return out
+    reason = v.get("r") or v.get("e") or s or "unknown"
+    out.update({"ok": False, "called": False, "outcome": str(s or "refused"), "reason": str(reason)[:200]})
+    return out
 
 
 def main(argv=None):

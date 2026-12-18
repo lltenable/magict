@@ -1,6 +1,6 @@
 # 自动悬赏运行时（Frida + V8，适配 MCGame 0.17.2）
 
-本目录是主仓内的**只读/受控**运行时代码副本，来源于工作区 `D:/harness工作区/mcgame-kit/`。
+本目录是主仓内的**受控**运行时代码副本，来源于工作区 `D:/harness工作区/mcgame-kit/`。2026-12-18 晚起按用户新要求加入全自动闭环：只读观察 + 受控调用官方 JS 接口，并仅允许在野外目标图经官方 `g.auto.startAuto()` 开启内置自动战斗（见文末新章节）。
 它通过 Frida 附加到已经手动登录进入世界的 `MCGame.exe`，只在同一 V8 上下文调用游戏自身 JS 对象，
 不使用 CUA、截图、键鼠模拟，不改游戏文件，不发裸协议包。
 
@@ -71,7 +71,7 @@ D:/python/python.exe -m unittest discover -s . -p 'test_*.py'
 - 成功判据：raw `flag:true` + 官方本地 `has:false`/`log:true` + 新 `observe` 任务簿无该 qid。
 - 公开仓库不放真实账号/凭据/原始日志；真实尝试与原始日志留在 `D:/harness工作区/bounty-eb59/runs/`。
 
-### 当前状态（2026-12-18 16:28–16:34 实机，客户端 0.17.2，PID 12940）
+### 历史状态（2026-12-18 16:28–16:34 实机，客户端 0.17.2，PID 12940）；最新状态见文末 21:13 更新章节
 
 - 持久附着与同会话连续只读稳定性：同一 worker 进程 30 次只读全部成功、0 错误，中位约 16ms。
 - 0.17.2 适配后真实交付 **19 条**：NPC 446 的 1432/1417/1418/1419/1426/1427/1428/1430/1434/1435/1436/1437/1439/1440/1441/1442（16 条），
@@ -80,5 +80,89 @@ D:/python/python.exe -m unittest discover -s . -p 'test_*.py'
 - 交付后实时状态（末次只读）：`mapId=31`，位置 `(1047,927)`，HP 79352；剩余 10 条悬赏 = 1 条可交
   （1429，旧历史阻断不重试）+ 9 条进行中 state103（1475/1476/1477/1479/1482/1484/1485/1486/1487）。
 - 同会话连续提交的 `pacing.targetGapMs` 实测 2025.4–2984.8ms（落在配置的 2000–3000ms 区间内）。
-- 旧历史条目 1429/1413/1414 原样保留；未接取任何新悬赏、未取消、未花费金币/券/道具、未动内置自动战斗。
-- 仍未完成：WinForms 主框架接入、自动接取→打怪/收集→回交闭环、奖励选择（`data.at===2`）、真实服务端边界阈值探测。
+- 旧历史条目 1429/1413/1414 原样保留；未接取任何新悬赏、未取消、未花费金币/券/道具、未动内置自动战斗。（以上是该轮 16:28–16:34 当时的状态；后续用户新要求与全自动实机结果见文末。）
+- 该轮结束时仍未完成：WinForms 主框架接入、自动接取→打怪/收集→回交闭环、奖励选择（`data.at===2`）、真实服务端边界阈值探测。（自动接取/怪物规划/整圈编排随后已于 2026-12-18 晚落地并完成部分实机验证，现状见文末“当前状态（2026-12-18 21:13 更新）”。）
+
+---
+
+## 2026-12-18 晚：0.17.2 全自动闭环模块（悬赏板接取 → 传送野外/官方内置自动战斗 → 击杀推进 → 交付优先）
+
+此前本 README 的“当前状态（16:28–16:34）”只反映当时那轮受控交付，旧文“未接取新悬赏、未动内置自动战斗、闭环未适配”等表述已不代表当前状态。自本节起，主仓 `tools/bounty_runtime_0172/` 已同步工作区经实机验收的悬赏板接取、怪物规划、整圈编排与官方内置自动战斗开启模块；`bounty_host.py`、`tests/test_bounty_host.py`、`tests/test_deliver.py`、`tests/test_transport_0172.py`、`tests/node_runtime_fixture.cjs` 仍是主仓布局适配版，本次未改动。
+
+### 新增/更新模块
+
+| 文件 | 说明 |
+|---|---|
+| `bounty_board_0172.py` | 悬赏板薄层：`Board0172.read_candidates()`（官方 `initCB` 只读候选，只有 `s=="resolved"` 且 `f===true` 才 `ok`）、`Board0172.take(key, qid, action_id)`（官方 `takeCBQuest [String(key)]` 薄层单发，严格校验 key/qid/action_id，不持久化、不重试）、`safe_kill_candidates(reply)`（只放行 state 102 且 kinds 为非空真 int、全部 ∈{1,2} 的候选；捕捉 kind3 单独/混合、未知/空/字符串 kind 一律不进安全集）。模块无自带 CLI，作为库被编排器调用。 |
+| `js/moli_q0172_board.js` | 5864B 纯 ASCII：只调官方 `game.ask('initCB',[])` 读候选、`game.ask('takeCBQuest',[key])` 接取；按 action id 缓存，同一 id 只发一次（重复读返回缓存结果）；不碰共享 `net.call`。 |
+| `bounty_hunt_0172.py` | 纯离线狩猎规划 `plan_hunt(status, db_path=None)`：只读静态 sqlite，不连游戏。同类怪跨多个任务时 `remaining` 取各任务剩余的最大值（共享叠加取 max，不本地扣减）；双图/多图任务按 `byMap` 分图调度（mapId 升序）；收集类 kind1 经 `creature_loot` 映射掉落怪及地图，标 `remainingKnown=False`；捕捉 kind3、混合 kind、未知/空/字符串 kind 不规划。另提供 `read_auto_state(transport)`（只发只读 `op=autostate`）与 `npc_delivery_info(npc_id)`（只读静态 NPC 所在图）。 |
+| `js/moli_q0172_huntstate.js` | 3213B 纯 ASCII、只读 autostate：读取 `g.auto.auto/shown/played` 与 `a.inBattle/a.battle.fighting/a.mapId/a.templateId/a.player.taskSweep/hp/posX/posY`；未知字段保持 null 不强迫成 false；无 `startAuto`/`stopAuto`/发包。 |
+| `bounty_loop_0172.py` | 整圈编排 `run_loop(runner, ...)` 状态机 + CLI（`build_parser/main`，`python bounty_loop_0172.py --help`）。 |
+| `js/moli_q0172_autostart.js` | 2850B 纯 ASCII：仅调用官方 `g.auto.startAuto()`（无参、在 `g.auto` 上直接调用，不耗资源、不发包）；只读确认 `auto===false` 才调，`auto===true` 返回 `already_on` 不再调，调用后以 `after/auto===true` 复核；不调 `stopAuto`/`pressAuto`/`hidePanel`，不改 `game.ui`、不发包。 |
+| `bounty_0172.py`（新版） | 含 `AUTOSTART`/`BOARD` 模板常量；`Frida0172.invoke` 路由 `op=transport → js/moli_q0172_transport.js`、`op=cbinit/cbtake → js/moli_q0172_board.js`、`op=autostart → js/moli_q0172_autostart.js`（其余仍走宿主）；`Teleport0172`（免费传送）、`deliver_any`（跨图先免费传送再同图官方交付）、新增 `enable_auto(runner)`（经 `op=autostart` 单次官方调用，仅以重读确认 `auto===true` 判成功）。 |
+
+### 新增 CLI 用法
+
+```powershell
+# 整圈编排（有界运行；--log 为结构化报告 JSON，缺省 runs/loop_<时间戳>.json，唯一命名不覆盖旧文件）
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_loop_0172.py --pid <PID> --max-seconds 180 --max-cycles 50 --poll-interval 1.0 --log <json>
+# 其它真实可选参数：--runs-dir <dir> --npc-distance 150 --arrive-wait 1.2 --take-wait 4.0 --teleport-wait 8.0
+#   --max-wait 40 --max-takes-per-run 30 --wait-auto-seconds 0 --no-hunt --no-take --no-deliver
+# 免费传送（bounty_0172.py 既有动作 status/deliver/deliver-any/finish/walk/read-npc/teleport 不变）
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_0172.py --pid <PID> teleport --link '[@MA|16|玉蜂林]'
+```
+
+- `bounty_loop_0172.py` 到 `max_cycles`/`max_seconds` 上限即正常结束（`outcome=max_cycles|max_seconds`、`ok=false`）；stdout 打印紧凑摘要，退出码 0 仅当 `ok=true`；完整 ticks/taken/delivered/blocked 报告在 `--log` 指向的 JSON。`bounty_0172.py` 没有单独的 `take`/`autostart` 子命令，板接取与开启内置自动战斗由整圈编排调用。
+- `bounty_board_0172.py` 没有自带 CLI，仅作为库使用（模块 docstring 的用法形状）：
+
+```python
+import bounty_0172 as a172
+from bounty_board_0172 import Board0172, safe_kill_candidates
+r, tr = a172.make_runner(PID)              # PID 为当前 MCGame.exe 进程号
+reply = Board0172(r).read_candidates()     # 只读官方 initCB，不写账本
+safe, skipped = safe_kill_candidates(reply)  # 上层必须用它过滤
+# Board0172.take(key, qid, action_id) 只是薄层单发、不记 AttemptStore；真实接取必须走 bounty_loop_0172.run_loop（先 claim 后发送、同一 action id 只发一次）。
+```
+
+### 全自动闭环策略（按 `bounty_loop_0172.py::run_loop` 真实实现）
+
+- **每轮先硬门控**：每圈重新 `observe`；`ready` 非真、HP 未知/≤0、`taskSweep!==false`、场景布尔字段缺失即停止对应 `unknown_status`/`player_hp_unknown_or_dead`/`task_sweep_or_unknown_stop`/`scene_state_unknown`。`inBattle/fighting/paused` 为真时只记录 `wait_battle_or_paused` 并按 `poll_interval` 只读等待，不做任何动作。
+- **① 交付优先**：`classify_ready` 只把 state 104、`delivery_eligible`（非捕捉等全部门控）且**无任何历史 finish 尝试**的 qid 列为可交；有历史尝试的只记 `blocked_prior_attempt`，永不重试。有可交时查静态 `npc_delivery_info(finishNpc)`（静态查不到再用运行时 `read_npc` 探 NPC 所在图，仍未知则记 `unresolved_npc_map` 跳过）：NPC 在别图先经 `Teleport0172` 免费传送，传送未确认到达即 `teleport_failed` 停止；到达后调 `runner.deliver` 走官方 `closeTo`/`quests.finish` 全部门控（`retry_rejected_distance=False, attempts=1`；`at==2` 选奖励仍拒绝）。交付成功则继续下一轮继续清其余 104；交付失败立即停整圈。
+- **② 接取阶段**：交付清空后进入，不管是否已有进行中 103 任务；只要板上还有安全非捕捉候选就逐条接：`initCB` 只读 → 跳过已持有 qid、key 已尝试、qid 历史尝试过的候选 → 生成 `t_`+10 位十六进制 action id → `AttemptStore.claim("take", key, ...)` **先记账再发送** → 官方 `takeCBQuest [String(key)]` → 要求 `s=resolved,f=true` 并在 `take_wait`（默认 4s）内轮询新 `observe` 看到该 qid 以 `state>=103` 出现才记 success。每成功一条重新读板继续，直到 `initCB` 回 `f:false`（无可接/服务端拒绝）、无安全候选、达到 `max_takes_per_run`（默认 30）或 `max_seconds` 到期。**`f:false` 记 `flag_false` 后转击杀阶段，不视为失败、不重发该 key**。`f:true` 但观察窗内任务簿未见 → `accepted_unconfirmed` 停止且绝不重发；timeout/transport_error/refused/rejected → 记录后停止不重发；`initCB` 失败/超时 → `board_error` 停止。纯捕捉候选（如实测 key"8"→1443 kinds[3,3,3,3]）每次读板都被 `kind_not_allowed` 过滤跳过，不进入 take。
+- **③ 击杀规划**：`plan_hunt` 只规划 kind2 击杀与 kind1 收集。同类怪跨多个任务共享击杀进度：`remaining` 取各任务剩余 **max** 叠加，不本地扣减；多图/双图任务按 `byMap` 分图调度（每项含 `mapId/mapName/creatures/qids`，按 mapId 升序）；收集类 kind1 由 `creature_loot` 映射到掉落怪与其地图，标 `remainingKnown=False`（数量不可靠，不据此判剩余归零）。捕捉 kind3（单独或混合）、未知/空/字符串 kind 不规划，进 `captureQids`/`unresolved`。
+- **④ 站桩/切图**：`plan_hunt.activeQids` 为空时，若有待交付 → `deliver_unresolved_pending` 停止；否则按 take 结果返回 `no_more_candidates`/`max_takes_per_run`（`ok=true`）或 `cannot_take_more_nothing_to_do`/`nothing_to_do` 停止。有 active 时：当前图已在 `byMap` → 原地等；不在 → `pick_next_map` 取 `byMap` 首选图（mapId 最小）免费传送，失败 `teleport_failed` 停止。每轮重新观察/规划：本图 remaining 都归零或本图不再在 `byMap` 后自动切 `byMap` 下一图；全部 active 完成（`byMap` 空）但服务端尚未变 104 时，若只读看到内置 auto 仍开着则 `waiting_server_state` 只读等待，否则 `auto_battle_not_enabled` 停止（`wait_auto_seconds` 默认 0）；服务端一旦给出新 104，下一轮回到 ① 交付优先，清完继续接取/狩猎。
+- **⑤ 官方开启内置自动战斗（仅野外目标图）**：到 `byMap` 中的目标图后先只读 `op=autostate`；仅当 `autoKnown===true && auto===false` 才经 `enable_auto` → 官方 `g.auto.startAuto()`（无参、无前置、不耗资源、不发包）。回执 `s=called,auto=true,...` 后 loop 再独立重读确认 `autoKnown===true && auto===true`；若调用本身失败（`called/ok` 非真）立即 `auto_enable_failed` 停止；若已调用但独立重读仍未确认开启，则按 `auto_enable_retries=3` 有界重试，达到上限仍失败即 `auto_enable_failed` 停止。`auto===true` 不重复调用（`already_on`）；`autoKnown!==true`（未知）不会当作 false 去开，默认直接 `auto_battle_not_enabled` 停止。**城镇/交付图/非目标图不读不动 auto；任何地方不调 `stopAuto`/`pressAuto`/`restore`/`hidePanel`/`pressUnit`/`battleCmd`，不改 `game.ui`，不发其它战斗或攻击包**；战斗中只读等待，由游戏内置自动战斗在用户挂机原地遇敌/满怪 buff 下自行出手。
+
+### 安全边界更正（相对旧文“绝不启停自动战斗”）
+
+- 按用户 2026-12-18 新需求改为**全自动**：仅在**野外目标图**且只读确认 `autoKnown===true && auto===false` 时，由脚本调用官方 `g.auto.startAuto()`（无参、无前置、不耗资源、不发包），只读复核 `auto===true` 后靠内置自动战斗打完。**城镇不自动开、任何地方不调 `stopAuto`、不重置、不调其它战斗/攻击接口、不发攻击包**。
+- 金币传送 `useItemGold`（免费传送模板仅在背包有定时道具时走 `Core.useTransport(mapId,false)`，无则拒绝 `no_free_timed_pass`）、花券、自动取消任务仍**禁止**；`autoTask*`/`autoExp` 等其它挂机/离线收益接口不调用。
+- 捕捉 kind3（单独或混合）永不接取、交付或追踪；未知/空/字符串 kind 保守阻断；任何 take/finish 先记账只发一次，历史尝试不重发；同类怪共享击杀叠加取 max，不本地扣减。
+
+### 2026-12-18 21:08–21:10 实机验收真实结果（PID 13780，客户端 0.17.2）
+
+- 起点只读：`map31 (3000,1800)`，角色 Lv74，HP 79352，预检 `auto=false`。
+- 真实接取 4 条成功，均为官方 `game.ask('takeCBQuest',[key])`，回执均 `s=resolved,f=true,i=key,info=null`，新 `observe` 确认 state103：
+
+| key | qid | action id | 时间 |
+|---|---|---|---|
+| `"1"` | 1439 | `t_edd58c062c` | 21:08:57 |
+| `"2"` | 1425 | `t_befe3f7d71` | 21:08:59 |
+| `"3"` | 1426 | `t_c7c5983e90` | 21:09:00 |
+| `"5"` | 1441 | `t_6e36ad8999` | 21:09:04 |
+
+- `key"8"`→1443 `kinds[3,3,3,3]` 纯捕捉每次 `kind_not_allowed` 跳过；4 条成功后 `initCB` 返回 `f:true,n:1` 仅剩 key8 → 无安全候选 → 转 hunt。真实 attempts 仅新增 take key 1/2/3/5；旧 key`"6"`(1421) 与 finish 记录全未动；1429 以 `blocked_prior_attempt`（旧 `flag_false f_522793ad91`）阻断未重试；`delivered` 为空。
+- 免费传送 `31→16 玉蜂林`：`arrived`，耗时 2.08s（背包有 1363 逍遥游(30天)，免费分支 `useTransport(16,false)`）。到位只读 `auto=false,autoKnown=true` → 调用官方 `g.auto.startAuto()` → `s=called,auto=true,autoShown=true,autoPlayed=0` → 只读复核 `auto===true`；随后 `played 1→4`、`inBattle/fighting` 多次为 true。全程未调用 `stopAuto`/`useItemGold`/取消任务/攻击包。
+- 运行到上限：`outcome=max_cycles`（50 圈约 88s，`ok=false` 属有界运行正常结束）；日志在工作区 `D:/harness工作区/bounty-eb59/runs/loop_live_02.json`（215081B，工作区不在仓）。
+- 之后 21:12:19 只读 `status`：`map16 (1600,500)`，`inBattle=false`；总悬赏 14 = 可交仅 1429（历史阻断）+ 进行中 13 条（旧 9 + 新 4）。新 4 条：1425 苍蝇老虎 20→2（剩 2）；1441 仙人掌 15→0 已完成 / 顽童冰妖 15 未动；1426 冒险雪鼠 20 未动；1439 愤怒之王 1 未动。旧 9 条（map28 云麓山脉）未动。说明内置自动战斗确实在打，任务进度真实推进。
+
+### 离线回归与主仓路径说明
+
+- 主仓副本测试命令：`cd D:/Git/11/magict/tools/bounty_runtime_0172/tests; D:/python/python.exe -m unittest discover -s . -p 'test_*.py'` → `Ran 266 tests ... OK`（exit 0，约 9.5s）。构成：旧 80（test_bounty_host 51 + test_deliver 16 + test_transport_0172 13）+ 新 test_board_0172 31 + test_hunt_0172 64 + test_loop_0172 73 + test_autostart_0172 18 = 266（即 175 基线 + loop 73 + autostart 18）。全部纯离线（Python unittest + Node 假 V8 夹具），不附加实机。
+- 路径：`bounty_hunt_0172.py` 的 `DEFAULT_DB_PATH` 与 `test_hunt_0172.py` 的 `DB_PATH` 仍指向真实只读静态库 `D:/harness工作区/mcgame-data/build/mcgame_data.sqlite`；`bounty_0172.py` 的 `REAL_RUNS` 与 `bounty_loop_0172.py --runs-dir` 默认仍指向 `D:/harness工作区/bounty-eb59/runs`（真实账本/日志目录，不入仓）——与主仓 `bounty_host.py` 的默认真实路径做法一致，故保留硬编码。JS 模板路径均相对模块自身（`HERE/js/...`），主仓副本使用主仓 `js/`。新复制的 4 个测试文件已自带 `KIT = TESTS.parent if (TESTS.parent / "bounty_host.py").is_file() else ROOT / "mcgame-kit"` 主仓自适应，夹具只用系统临时目录，不写真实 runs；11 个复制文件与工作区来源 SHA-256 完全一致，未再改动。
+
+### 当前状态（2026-12-18 21:13 更新）
+
+- 离线：新模块经验收修复（board F1–F5、hunt 4 项 findings）后，离线测试由 175 基线增至 **266 项全绿**；工作区与主仓副本均 `Ran 266 tests OK`。
+- 实机：**4 条真实接取成功并开始自动战斗击杀，任务进度真实推进**（见上节）；官方 `startAuto` 于 21:09 实机调用成功。这证明“读板接取 → 免费传送野外目标图 → 官方开启内置自动战斗 → 击杀计数推进”已真实发生。
+- 未完成/边界：一整轮“击杀→变 104→免费传回城→`closeTo` NPC→官方 finish→再继续接”的**完整闭环尚未在本次运行内实机走完**（本次 `max_cycles` 结束时尚在玉蜂林战斗，之后只读观察到进度推进但无新 104 可交）；1429 仍历史阻断；奖励选择 `at==2` 未支持；WinForms 主框架未接入；双图任务 `byMap` 调度仅离线单测，本次只实机到达并打了第一张图 map16，自动切到第二张图（map35 冰石雪原）尚未实机触发；收集类 kind1 未实机；内置 auto 仅由脚本在野外目标图开启，城镇未动；真实服务端边界阈值未探测。
