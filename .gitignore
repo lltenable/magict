@@ -72,3 +72,7 @@ raw/
 /Maps/
 /Client/
 /MCGame-windows/
+
+# Python caches
+__pycache__/
+*.pyc
