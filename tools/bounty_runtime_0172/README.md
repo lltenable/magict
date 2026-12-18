@@ -64,9 +64,8 @@ D:/python/python.exe -m unittest discover -s . -p 'test_*.py'
 
 - 只操作已手动进入世界的角色；不自动登录/切号/重启游戏，不改游戏文件，不用 CUA/截图/键鼠。
 - **永不接/交 kind3 捕捉**（单独或混合）；未知/空/字符串 kind 保守阻断；不按任务名猜类型。
-- 已有尝试记录（任何状态）一律阻断；`timeout`/`transport_error`/`accepted_unconfirmed` 等绝不自动重发；
-  只有显式 `flag:false` 且 `reasonClass=="distance"` 才允许在同一 NPC 阈值内“真正移动后”的一次受控重试；
-  人工 `--allow-retry-timeout` 最多一次且总 distinct action id 不超过 2。
+- **轮次语义（2026-12-19 起）**：上一轮已完成（最新成功 take 之后有成功 finish，含已归档记录）的 qid，在公告板再次给出时可重新接取；交付前旧 finish 记录归档到 `archive.finish`，同 key 新报价归档到 `archive.take`。**上一轮未完成（有 take 无后续成功 finish，或历史 take 非 success）仍一律阻断**，绝不重复接取。
+- `timeout`/`transport_error`/`accepted_unconfirmed` 等绝不自动重发；只有显式 `flag:false` 且 `reasonClass=="distance"` 才允许在同一 NPC 阈值内“真正移动后”的一次受控重试，总 distinct action id ≤2；人工 `--allow-retry-timeout` 最多一次且总 distinct action id 不超过 2。
 - 移动只走官方 `closeTo/routeTo`；`move.sent` 不是到达，距离用最新 `player.posX/Y` 与实时 NPC 坐标计算。
 - 成功判据：raw `flag:true` + 官方本地 `has:false`/`log:true` + 新 `observe` 任务簿无该 qid。
 - 公开仓库不放真实账号/凭据/原始日志；真实尝试与原始日志留在 `D:/harness工作区/bounty-eb59/runs/`。
@@ -161,8 +160,93 @@ safe, skipped = safe_kill_candidates(reply)  # 上层必须用它过滤
 - 主仓副本测试命令：`cd D:/Git/11/magict/tools/bounty_runtime_0172/tests; D:/python/python.exe -m unittest discover -s . -p 'test_*.py'` → `Ran 266 tests ... OK`（exit 0，约 9.5s）。构成：旧 80（test_bounty_host 51 + test_deliver 16 + test_transport_0172 13）+ 新 test_board_0172 31 + test_hunt_0172 64 + test_loop_0172 73 + test_autostart_0172 18 = 266（即 175 基线 + loop 73 + autostart 18）。全部纯离线（Python unittest + Node 假 V8 夹具），不附加实机。
 - 路径：`bounty_hunt_0172.py` 的 `DEFAULT_DB_PATH` 与 `test_hunt_0172.py` 的 `DB_PATH` 仍指向真实只读静态库 `D:/harness工作区/mcgame-data/build/mcgame_data.sqlite`；`bounty_0172.py` 的 `REAL_RUNS` 与 `bounty_loop_0172.py --runs-dir` 默认仍指向 `D:/harness工作区/bounty-eb59/runs`（真实账本/日志目录，不入仓）——与主仓 `bounty_host.py` 的默认真实路径做法一致，故保留硬编码。JS 模板路径均相对模块自身（`HERE/js/...`），主仓副本使用主仓 `js/`。新复制的 4 个测试文件已自带 `KIT = TESTS.parent if (TESTS.parent / "bounty_host.py").is_file() else ROOT / "mcgame-kit"` 主仓自适应，夹具只用系统临时目录，不写真实 runs；11 个复制文件与工作区来源 SHA-256 完全一致，未再改动。
 
-### 当前状态（2026-12-18 21:13 更新）
+### 当前状态（2026-12-18 21:13 更新）——已被文末《2026-12-18 23:50 – 2026-12-19 01:10 实机》章节取代
 
 - 离线：新模块经验收修复（board F1–F5、hunt 4 项 findings）后，离线测试由 175 基线增至 **266 项全绿**；工作区与主仓副本均 `Ran 266 tests OK`。
 - 实机：**4 条真实接取成功并开始自动战斗击杀，任务进度真实推进**（见上节）；官方 `startAuto` 于 21:09 实机调用成功。这证明“读板接取 → 免费传送野外目标图 → 官方开启内置自动战斗 → 击杀计数推进”已真实发生。
 - 未完成/边界：一整轮“击杀→变 104→免费传回城→`closeTo` NPC→官方 finish→再继续接”的**完整闭环尚未在本次运行内实机走完**（本次 `max_cycles` 结束时尚在玉蜂林战斗，之后只读观察到进度推进但无新 104 可交）；1429 仍历史阻断；奖励选择 `at==2` 未支持；WinForms 主框架未接入；双图任务 `byMap` 调度仅离线单测，本次只实机到达并打了第一张图 map16，自动切到第二张图（map35 冰石雪原）尚未实机触发；收集类 kind1 未实机；内置 auto 仅由脚本在野外目标图开启，城镇未动；真实服务端边界阈值未探测。
+
+## 2026-12-18 23:50 – 2026-12-19 01:10 实机：0.17.2 全自动悬赏流水线（批量交付 / 蓝旗刷新 / 轮次语义 / 常驻守护 / 距离修复）
+
+本节取代 21:13 章节的“当前状态/边界”。以下行为与数字均来自真实常驻运行（`D:/harness工作区/bounty-eb59/runs/` 账本与日志，不入仓）。
+
+### 新增/更新模块
+
+| 文件 | 说明 |
+|---|---|
+| `js/moli_q0172_flags.js`（新增，<6KB 纯 ASCII） | `op=cbflag` 调官方 `game.ask('initCBByItem',[k])` 刷新公告板（k 默认 3=蓝，模板 1332）；`op=cbflagcount` 只读 `itemNum(29, flag)` 预检，不消耗；返回 `JSON.stringify({ok:true,nonce})`，不发裸包。 |
+| `bounty_board_0172.py`（更新） | `Board0172.flag_count()` 只读预检、`Board0172.refresh()` 官方刷新薄层；两者都按 action id 单发，不重复发送。 |
+| `bounty_loop_0172.py`（更新） | 批量集中交付、动态换图（`mapTotals/huntOrder`）、unknown 宽限、`loop.stop` 优雅退出与每 tick 状态文件、`npc_distance=50` + 停稳等待、轮次归档、蓝旗刷新预算。 |
+| `tests/test_flags_0172.py`（新增） | 蓝旗模板 ASCII/尺寸、预算、预检、usageLog、轮次筛选与换图顺序的离线回归。 |
+
+### CLI（启动常驻 / 停止 / 看状态）
+
+```powershell
+# 启动常驻：max-cycles/max-seconds 默认 0=无限；每 tick 原子写 runs/loop_live_state.json
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_loop_0172.py --pid <PID> --poll-interval 1.0 --npc-distance 50 --deliver-batch-min 6 --unknown-grace-seconds 180
+# 优雅退出：进程在当前 tick 结束后返回 stopped_by_user，不丢账
+New-Item -ItemType File D:/harness工作区/bounty-eb59/runs/loop.stop
+# 实时状态（updatedAt/cycles/phase/mapId/inBattle/auto/autoPlayed/ready/active/pendingDeliver...）
+Get-Content D:/harness工作区/bounty-eb59/runs/loop_live_state.json -Raw
+# 有界调试/单条交付（不攒批、不刷卡）
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_loop_0172.py --pid <PID> --max-cycles 20 --deliver-batch-min 0 --no-refresh
+```
+
+PID 必须先动态查当前 `MCGame.exe`，不要复用旧值。
+
+### 批量集中交付
+
+- 默认 `--deliver-batch-min 6`：可交数 <6 且仍有可推进任务（`byMap` 非空）时先攒（`deliver_batch_deferred_accumulate`），不逐条传送；没有目标/候选时强制交付小批量；`--deliver-batch-wait-seconds > 0` 才按时间上限强交（当前默认 0）。
+- 达到阈值后按目标地图分组（每图只做一次免费传送），同图按 NPC 分组连续交付；单条失败记 `deliver_failed` 并跳过，继续下一条/下一图，不中断整批。
+- 真实证据：`pending=4` 时保持不交；`ready=12` 时 00:40–00:41 一次交付 12 条。
+
+### 蓝旗刷新（官方 `initCBByItem`）
+
+- 板子 `f:false` 或无安全候选时，先 `cbflagcount` 只读预检：无旗（<1）→ `no_flag`，不发送、不记账、不动账本；有旗才 `claim r_<10hex>` 再 `cbflag` 调官方 `initCBByItem([3])`。
+- `usageLog` 逐次记录 `before/after/consumed/actionId/回执`；`empty_reply`（`s=error` 且 `consumed=0`、前后数量相同）非致命，记 `empty_reply`，不扣旗、不终止。
+- 预算：`--max-refresh-per-run`（默认 20）、`--no-refresh`、`--flag-color`（默认 3）、`--flag-template-id`（默认 1332）。真实：flag 25 条 / success 17 / 累计消耗 17 面；`empty_reply` 若干，均 consumed=0。
+
+### 动态换图
+
+- `plan_hunt` 的 `byMap` 汇总为 `mapTotals`（每图剩余总和降序，并列按 mapId 升序），`huntOrder` 即执行顺序。
+- `pick_next_map`：当前图剩余 >0 且 `>= max(5, 0.25 × 其他图最高剩余)` → 留在当前图；否则切到剩余最高的图。
+- 真实：`map28 剩 7 / 其他最高 81` → 换到 16；`map35 剩 78 / 其他最高 75` → 留在 35。
+
+### 常驻守护与 unknown 宽限
+
+- `max_cycles/max_seconds` 默认 0（无限）；`runs/loop.stop` 优雅退出；每 tick 原子写 `loop_live_state.json`。
+- `observe` 瞬时 not-ready 记 `unknown_wait_retry`，在 `--unknown-grace-seconds`（默认 180）内不停；超过才 `unknown_status_persistent` 停止。此前“一次 not-ready 就杀进程”的行为已废弃。
+- auto：仅野外目标图、只读 `autoKnown===true && auto===false` 时调官方 `g.auto.startAuto()`；城镇不动、任何地方不调 `stopAuto`。
+- 真实常驻：PID 36160（`--poll-interval 1.0 --npc-distance 50 --deliver-batch-min 6 --unknown-grace-seconds 180`）+ worker 19416；01:12 状态 `cycles=471, mapId=28, auto=true, autoPlayed=119, activeCount=14, pendingDeliver=0`。
+
+### 距离修复
+
+- `npc_distance` 默认 50（原 150 过宽）。传送后等 NPC 可读且玩家连续两次坐标不变（停稳）再调用交付。
+- 仅当服务端明确 `flag:false` 且 `reasonClass=="distance"`，才允许“真实重新靠近”后的一次受控重试，总 distinct action id ≤2。
+- 真实：95px 触发“距离太远”拒；1416 旧 `f_65a9094d8b` 被拒后重试成功 `f_1cbf8d569a`（attemptCount=2）。
+
+### 轮次语义（可重复悬赏）
+
+- 同一 qid 可重新接取：成功 take 之后有成功 finish 的旧记录在交付前归档到 `archive.finish`，以新 action id 重新交付；同一 key 的新报价归档到 `archive.take`。
+- 真实：`archive.finish` 37 个 qid、`archive.take` 10 个 key；1425/1426/1441 等均归档旧记录后重新成功。
+
+### 实机数字（`runs/bounty_attempts.json`，2026-12-18T23:50 之后）
+
+- `finish` 39 条、success 38；`archive.finish` 37 qid；`archive.take` 10 key；`flag` 25 条、success 17、累计消耗蓝旗 17 面。
+- `take` 当前 10 条 key1..10 → 1428/1414/1485/1479/1416/1476/1427/1477/1487/1442，全部 success。
+- 代表批次：00:29–00:30 交付 1413/1422/1431/1438/1442；00:40–00:41 一批 12 条（1415/1417/1427/1432/1434/1439/1440/1433/1414/1423/1424/1425）；00:43 1477；00:49 一批 8 条（1418/1419/1420/1430/1435/1436/1437/1441）；00:55 map10 NPC295 一次停留连续 6 条（1479/1482/1484/1485/1486/1487）；00:59 map31 NPC446 连续 4 条（1426/1427/1432/1439）；01:08 一批 9 条（1426/1427/1428/1432/1439 在 NPC446；1415 在 NPC465；1416 在 NPC510；1433 在 NPC519；1414 在 map9 NPC277）。
+- 1429 始终 `blocked_prior_attempt`（旧 `flag_false` 距离拒 `f_522793ad91`）。
+
+### 仍然禁止（本批未变）
+
+kind3 捕捉单独或混合永不接取/交付/追踪；未知/空/字符串 kind 阻断；不用 `useItemGold`（只走免费 `useTransport`）、不花券、不取消任务、不发裸协议包、不用 CUA/截图/键鼠；不调 `stopAuto`/不重置；take/finish/flag 一律先记账、同一 action id 只发一次。蓝旗消耗是用户授权行为，逐次写入 `usageLog` 与 `flag` 账本。
+
+### 离线回归
+
+- 工作区与主仓副本均 `Ran 307 tests OK`（原 304；新行为调整后净 +3 条守护/轮次用例）。此前 31 项过期断言已按新语义修正：失败类改为“记录并继续”、换图按 `mapTotals` 阈值、unknown 测试显式 `unknown_grace_seconds=0` 保持“超时停”、轮次按 `archive` 语义；kind3/超时不重发/1429 阻断/纯 ASCII 等安全断言全部保留。
+
+### 未完成 / 风险（如实）
+
+- `--deliver-batch-wait-seconds` 仍为 0：小批量只能靠“无目标/无候选”强制交付，长时间凑不满 6 条会一直不交（实测可接受，但未设时间兜底）。
+- unknown 宽限只经离线验证，未遇真实 worker/场景瞬时故障。
+- 多角色多开与 WinForms 中控未开始；奖励选择 `data.at===2`、收集类 kind1 仍未实机。

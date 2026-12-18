@@ -116,6 +116,28 @@ class World:
         self.board_reads = 0
         self.autostart_handler = None
         self.autostart_calls = 0
+        # blue-flag refresh (op=cbflag): default = no flags in bag (template refuses no_flag)
+        self.flag_count = 0
+        self.flag_item = 1332
+        self.flag_handler = None
+        self.flag_count_handler = None
+        self.flag_calls = []
+        self.flag_checks = []
+        self.flag_claim_at_send = []
+
+    def _default_cbflag(self, w, cmd):
+        w.flag_calls.append(dict(cmd))
+        before = w.flag_count
+        if before < 1:
+            return {"s": "refused", "r": "no_flag", "flagCount": before, "itemId": w.flag_item, "k": cmd.get("k")}
+        # consume exactly one flag; return fresh candidates through board_handler with refresh phase
+        after = before - 1
+        w.flag_count = after
+        w.board_reads += 1
+        reply = w.board_handler(w, {"op": "cbrefresh", "k": cmd.get("k"), "id": cmd.get("id")})
+        out = dict(reply)
+        out.update({"itemId": w.flag_item, "k": cmd.get("k"), "flagBefore": before, "flagAfter": after, "consumed": 1})
+        return out
 
     def _default_autostart(self, w, cmd):
         # Mirrors official g.auto.startAuto(): no args, sets shown=true, auto=true, played=0; returns undefined.
@@ -179,6 +201,21 @@ class FakeTransport:
         if op == "cbinit":
             w.board_reads += 1
             return w.board_handler(w, cmd)
+        if op == "cbflagcount":
+            # read-only itemNum(29, flag) pre-check: never consumes, never recorded in flag_calls
+            w.flag_checks.append(dict(cmd))
+            if w.flag_count_handler is not None:
+                return w.flag_count_handler(w, cmd)
+            if w.flag_count is None:
+                return {"s": "ok", "known": False, "flagCount": None, "itemId": w.flag_item,
+                        "k": cmd.get("k"), "r": "count_unknown"}
+            return {"s": "ok", "known": True, "flagCount": w.flag_count, "itemId": w.flag_item, "k": cmd.get("k")}
+        if op == "cbflag":
+            aid = str(cmd.get("id"))
+            w.flag_claim_at_send.append(bool(w.attempts is not None and w.attempts.has("flag", aid)))
+            if w.flag_handler is not None:
+                return w.flag_handler(w, cmd)
+            return w._default_cbflag(w, cmd)
         if op == "cbtake":
             key = str(cmd.get("key"))
             w.claim_at_send.append(bool(w.attempts is not None and w.attempts.has("take", key)))
@@ -303,18 +340,29 @@ class PickNextMapTests(unittest.TestCase):
         self.assertIsNone(loop.pick_next_map(None, 31))
         self.assertIsNone(loop.pick_next_map({"byMap": "bad"}, 31))
 
+    def _by_map(self, pairs):
+        return {"byMap": [{"mapId": m, "mapName": "m%d" % m, "qids": [1],
+                           "creatures": [{"creatureId": 900 + m, "name": "c", "remaining": rem, "tasks": [1]}]}
+                          for m, rem in pairs]}
+
     def test_not_in_plan_returns_first(self):
-        plan = {"byMap": [{"mapId": 16}, {"mapId": 35}]}
+        plan = self._by_map([(16, 10), (35, 3)])
         self.assertEqual(loop.pick_next_map(plan, 31), 16)
 
     def test_in_plan_stays(self):
-        plan = {"byMap": [{"mapId": 16}, {"mapId": 35}]}
+        # New rule: stay unless the current map is a thin remainder vs a richer map
+        # (cur < max(5, 0.25 * best_other)).
+        plan = self._by_map([(16, 10), (35, 10)])
         self.assertIsNone(loop.pick_next_map(plan, 16))
         self.assertIsNone(loop.pick_next_map(plan, 35))
 
     def test_finished_map_switches_to_next(self):
-        plan = {"byMap": [{"mapId": 35}]}
+        plan = self._by_map([(35, 10)])
         self.assertEqual(loop.pick_next_map(plan, 16), 35)
+
+    def test_thin_remainder_leaves_for_richer_map(self):
+        plan = self._by_map([(16, 40), (35, 4)])
+        self.assertEqual(loop.pick_next_map(plan, 35), 16)
 
     def test_1417_two_maps_real_planner(self):
         q = mk_quest(1417, 103, [2], [kill_req(297, 15, 15), kill_req(292, 15, 15)], finishNpc=446)
@@ -436,9 +484,10 @@ class RunLoopTests(LoopTestBase):
         w = World(map_id=31, quests=[mk_quest(1431, 104, [2], [kill_req(288, 1, 0)], finishNpc=277)])
         r, tr, ft = self.make(w)
         w.board_handler = lambda ww, cmd: {"s": "resolved", "f": False, "info": "no_candidates", "items": [], "n": 0, "t": 1}
-        report = self.run_loop(r, ft)
+        # Explicit batch_min=0 keeps the immediate-delivery semantics of this case.
+        report = self.run_loop(r, ft, deliver_batch_min=0)
         self.assertTrue(report["ok"], report)
-        self.assertEqual(report["outcome"], "no_more_candidates")
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         self.assertEqual([d["qid"] for d in report["delivered"]], [1431])
         d = report["delivered"][0]
         self.assertTrue(str(d["actionId"]).startswith("f_"))
@@ -497,7 +546,7 @@ class RunLoopTests(LoopTestBase):
         report = self.run_loop(r, ft, max_cycles=4)
         # town: board read, no candidate; teleport to wild 16; there auto is off -> official autostart -> confirmed on -> fight_in_place
         ops = tr.ops()
-        self.assertEqual(set(ops), {"observe", "cbinit", "autostate", "transport", "autostart"})
+        self.assertEqual(set(ops), {"observe", "cbinit", "autostate", "transport", "autostart", "cbflagcount"})
         self.assertLess(ops.index("cbinit"), ops.index("transport"))
         self.assertLess(ops.index("transport"), ops.index("autostate"))
         self.assertLess(ops.index("autostate"), ops.index("autostart"))
@@ -507,7 +556,9 @@ class RunLoopTests(LoopTestBase):
         self.assertEqual(w.auto.get("autoShown"), True)
         self.assertEqual(w.auto.get("autoPlayed"), 0)
         actions = [t["action"] for t in report["ticks"]]
-        self.assertIn("take_no_candidates_go_hunt", actions)
+        # no flags in the fake bag: read-only pre-check refuses to refresh, no claim, goes hunting
+        self.assertEqual(actions[0], "take_refresh_no_flag_go_hunt")
+        self.assertIn("take_no_safe_candidates_go_hunt", actions)
         self.assertIn("teleport_to_hunt_map", actions)
         self.assertIn("auto_enabled_fight_in_place", actions)
         self.assertLess(actions.index("teleport_to_hunt_map"), actions.index("auto_enabled_fight_in_place"))
@@ -527,9 +578,11 @@ class RunLoopTests(LoopTestBase):
         w.auto = {"s": "ok", "auto": True, "autoKnown": False, "autoShown": None, "autoPlayed": None}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=5)
-        self.assertEqual(report["outcome"], "auto_battle_not_enabled")
+        self.assertEqual(report["outcome"], "max_cycles")
+        self.assertFalse(report["ok"])
         self.assertFalse(any(c.get("op") in ("transport", "move", "questfinish", "cbtake") for c in tr.calls))
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
+        self.assertIn("auto_state_unknown_wait", [t["action"] for t in report["ticks"]])
         self.assertEqual(report["autoLast"].get("auto"), True)
         self.assertIs(report["autoLast"].get("autoKnown"), False)
 
@@ -540,13 +593,15 @@ class RunLoopTests(LoopTestBase):
         w.auto = {"s": "ok", "auto": False, "autoKnown": None, "autoShown": None, "autoPlayed": None}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=20, max_seconds=30.0, wait_auto_seconds=3.0, poll_interval=1.0)
-        self.assertEqual(report["outcome"], "auto_battle_not_enabled")
+        # Unknown auto state is never enabled; it keeps waiting, so the run ends on the
+        # time budget rather than on an auto_battle_not_enabled stop.
+        self.assertEqual(report["outcome"], "max_seconds")
         self.assertFalse(report["ok"])
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
         self.assertFalse(any(c.get("op") in ("cbtake", "transport", "move", "questfinish") for c in tr.calls))
         autos = [c for c in tr.calls if c.get("op") == "autostate"]
         self.assertGreaterEqual(len(autos), 4)
-        self.assertLessEqual(len(autos), 5)
+        self.assertIn("auto_state_unknown_wait", [t["action"] for t in report["ticks"]])
         self.assertEqual(report["autoLast"].get("auto"), False)
 
     def test_c4_wait_auto_seconds_on_wild_unknown_picks_up_when_user_enables_it(self):
@@ -569,7 +624,7 @@ class RunLoopTests(LoopTestBase):
         self.assertEqual(report["outcome"], "max_cycles")
         self.assertEqual(enabled_calls["n"], 0)
         actions = [t.get("action") for t in report["ticks"]]
-        self.assertIn("auto_battle_not_enabled_waiting", actions)
+        self.assertIn("auto_state_unknown_wait", actions)
         self.assertNotIn("auto_enable_failed", actions)
         self.assertEqual(report["autoLast"].get("auto"), True)
         self.assertFalse(any(c.get("op") == "transport" for c in tr.calls))
@@ -608,7 +663,7 @@ class RunLoopTests(LoopTestBase):
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=3)
         self.assertEqual(report["outcome"], "max_cycles")
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
         self.assertFalse(any(c.get("op") in ("transport", "move", "questfinish", "cbtake") for c in tr.calls))
         hunt_ticks = [t for t in report["ticks"] if t["phase"] == "hunt"]
         self.assertEqual([t["action"] for t in hunt_ticks], ["fight_in_place"] * 3)
@@ -657,7 +712,7 @@ class RunLoopTests(LoopTestBase):
         report = self.run_loop(r, ft, max_cycles=3)
         self.assertEqual(report["outcome"], "waiting_server_state")
         self.assertFalse(report["ok"])
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
         hunt_ticks = [t for t in report["ticks"] if t["phase"] == "hunt"]
         self.assertEqual([t["action"] for t in hunt_ticks], ["waiting_server_state"] * 3)
         self.assertEqual(hunt_ticks[0]["byMap"], [])
@@ -671,14 +726,17 @@ class RunLoopTests(LoopTestBase):
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=5)
         self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "teleport_failed")
+        # A failed hunt teleport is retried on later cycles (bounded by max_cycles);
+        # it never falls through to move/finish.
+        self.assertEqual(report["outcome"], "max_cycles")
         self.assertEqual(w.map_id, 31)
         tps = [c for c in tr.calls if c.get("op") == "transport"]
-        self.assertEqual(len(tps), 1)
+        self.assertTrue(tps)
+        self.assertLessEqual(len(tps), 5)
         tp_ticks = [t for t in report["ticks"] if t.get("teleport")]
-        self.assertEqual(len(tp_ticks), 1)
-        self.assertFalse(tp_ticks[0]["teleport"]["ok"])
-        self.assertIn("no_free_timed_pass", str(tp_ticks[0]["teleport"].get("outcome")))
+        self.assertEqual(len(tp_ticks), len(tps))
+        self.assertTrue(all(not t["teleport"]["ok"] for t in tp_ticks))
+        self.assertTrue(all("no_free_timed_pass" in str(t["teleport"].get("outcome")) for t in tp_ticks))
         for op in ("move", "questfinish", "cbtake"):
             self.assertNotIn(op, tr.ops())
         self.assertLess(tr.ops().index("cbinit"), tr.ops().index("transport"))
@@ -775,8 +833,8 @@ class RunLoopTests(LoopTestBase):
         w.take_handler = lambda ww, cmd: {"s": "resolved", "f": False, "i": None, "info": "已接满或不可接", "ret": False}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=6)
-        self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "cannot_take_more_nothing_to_do")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         takes = [c for c in tr.calls if c.get("op") == "cbtake"]
         self.assertEqual(len(takes), 1)
         self.assertEqual(w.board_reads, 1)
@@ -837,10 +895,13 @@ class RunLoopTests(LoopTestBase):
                                           or {"s": "resolved", "f": True, "i": "1", "info": None, "ret": True})
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=5, take_wait=0.05)
-        self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "take_accepted_unconfirmed")
+        # Unconfirmed take is recorded and the loop moves on (no resend); with no
+        # remaining work it settles on idle_nothing_to_do (ok=True).
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         self.assertEqual(writes["n"], 1)
-        self.assertEqual(w.board_reads, 1)
+        # A later cycle re-reads the board, but the same key is never re-sent.
+        self.assertGreaterEqual(w.board_reads, 1)
         self.assertEqual(report["taken"], [])
         self.assertEqual(len(report["takeUnconfirmed"]), 1)
         self.assertEqual(report["takeUnconfirmed"][0]["key"], "1")
@@ -859,8 +920,8 @@ class RunLoopTests(LoopTestBase):
         w.take_handler = lambda ww, cmd: {"s": "pending"}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=5)
-        self.assertEqual(report["outcome"], "take_timeout")
-        self.assertFalse(report["ok"])
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
+        self.assertTrue(report["ok"])
         self.assertEqual(len([c for c in tr.calls if c.get("op") == "cbtake"]), 1)
         self.assertEqual(len(report["takeErrors"]), 1)
         self.assertEqual(report["takeErrors"][0]["status"], "timeout")
@@ -879,11 +940,11 @@ class RunLoopTests(LoopTestBase):
             sub = "i3_%d" % i
             r, tr, ft = self.make(w, sub=sub)
             report = self.run_loop(r, ft, max_cycles=5, log_path=self.tmp / sub / "loop_report.json")
-            self.assertFalse(report["ok"])
-            self.assertIn(report["outcome"], ("take_rejected", "take_refused"))
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["outcome"], "idle_nothing_to_do")
             self.assertEqual(len([c for c in tr.calls if c.get("op") == "cbtake"]), 1)
             stored = r.attempts.data["take"]["1"]
-            self.assertEqual(stored["status"], report["outcome"][len("take_"):])
+            self.assertIn(stored["status"], ("rejected", "refused"))
             self.assertEqual(len(report["takeErrors"]), 1)
 
     def test_i4_take_transport_exception_stops_and_records(self):
@@ -897,8 +958,8 @@ class RunLoopTests(LoopTestBase):
         w.take_handler = boom
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=5)
-        self.assertEqual(report["outcome"], "take_transport_error")
-        self.assertFalse(report["ok"])
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
+        self.assertTrue(report["ok"])
         stored = r.attempts.data["take"]["1"]
         self.assertEqual(stored["status"], "transport_error")
         self.assertEqual(len([c for c in tr.calls if c.get("op") == "cbtake"]), 1)
@@ -915,7 +976,7 @@ class RunLoopTests(LoopTestBase):
         before = copy.deepcopy(r.attempts.data)
         report = self.run_loop(r, ft, max_cycles=5)
         self.assertTrue(report["ok"], report)
-        self.assertEqual(report["outcome"], "no_more_candidates")
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         self.assertEqual([c for c in tr.calls if c.get("op") == "cbtake"], [])
         self.assertEqual(r.attempts.data, before)
         self.assertEqual(r.attempts.data["take"]["6"]["action_id"], "t_14eab198e6")
@@ -935,7 +996,7 @@ class RunLoopTests(LoopTestBase):
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=8, poll_interval=1.0)
         self.assertTrue(report["ok"], report)
-        self.assertEqual(report["outcome"], "no_more_candidates")
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         actions = [t["action"] for t in report["ticks"]]
         self.assertEqual(actions[:3], ["wait_battle_or_paused"] * 3)
         for i, key in enumerate(("inBattle", "fighting", "paused")):
@@ -979,11 +1040,27 @@ class RunLoopTests(LoopTestBase):
         w = World(map_id=31, quests=[])
         w.not_ready = "scene"
         r, tr, ft = self.make(w)
-        report = self.run_loop(r, ft, max_cycles=3)
+        # Zero grace keeps the "persistent unknown stops" semantics: by default the
+        # loop retries a transient not-ready observation for unknown_grace_seconds.
+        report = self.run_loop(r, ft, max_cycles=3, unknown_grace_seconds=0)
         self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "unknown_status")
+        self.assertEqual(report["outcome"], "unknown_status_persistent")
         self.assertEqual(tr.ops(), ["observe"])
         self.assertIn("scene", report["lastError"])
+
+    def test_m2_unknown_status_within_grace_recovers(self):
+        w = World(map_id=31, quests=[])
+        w.not_ready = "scene"
+
+        def hook(ww):
+            if ww.n_obs >= 2:
+                ww.not_ready = None
+        w.observe_hook = hook
+        r, tr, ft = self.make(w)
+        report = self.run_loop(r, ft, max_cycles=2, unknown_grace_seconds=10.0)
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report.get("unknownWait", {}).get("recovered"))
+        self.assertGreaterEqual(len([c for c in tr.calls if c.get("op") == "observe"]), 2)
 
     def test_n_task_sweep_and_hp_zero_stop(self):
         w = World(map_id=31, quests=[])
@@ -1012,12 +1089,16 @@ class RunLoopTests(LoopTestBase):
         w.board_handler = lambda ww, cmd: {"s": "resolved", "f": False, "info": "none", "items": [], "n": 0, "t": 1}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=4)
-        self.assertFalse(report["ok"])
-        self.assertIn(report["outcome"], ("runtime_npc_missing_or_unknown", "npc_or_map_unknown_stop"))
+        # Unreadable finish NPC: the finish is never sent; the failure is recorded and
+        # the loop moves on. The safety property is "no finish without a confirmed NPC".
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["outcome"], "idle_nothing_to_do")
         self.assertEqual(report["delivered"], [])
         self.assertFalse(any(c.get("op") in ("move", "questfinish", "transport") for c in tr.calls))
         self.assertFalse(r.attempts.has("finish", 1431))
         self.assertTrue(report.get("lastDeliver"))
+        self.assertFalse(report["lastDeliver"].get("ok"))
+        self.assertTrue(any(e.get("qid") == 1431 for e in (report.get("deliverErrors") or [])))
 
     def test_p_board_error_stops(self):
         w = World(map_id=31, quests=[])
@@ -1025,7 +1106,9 @@ class RunLoopTests(LoopTestBase):
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=4)
         self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "board_error")
+        # A board error is recoverable: it is recorded, no take is sent, and the loop
+        # keeps cycling instead of stopping.
+        self.assertEqual(report["outcome"], "max_cycles")
         self.assertEqual(len([c for c in tr.calls if c.get("op") == "cbtake"]), 0)
         self.assertTrue(report.get("boardErrors"))
 
@@ -1152,14 +1235,18 @@ class TakeBeforeHuntTests(LoopTestBase):
         w.take_handler = lambda ww, cmd: {"s": "resolved", "f": True, "i": "1", "info": None, "ret": True}
         r, tr, ft = self.make(w)
         report = self.run_loop(r, ft, max_cycles=6, take_wait=0.05)
+        # Unconfirmed take: the same key is never re-sent and the unconfirmed qid is
+        # never finished; the pre-existing active task keeps hunting, so the bounded
+        # run ends on max_cycles rather than stopping on the take result.
         self.assertFalse(report["ok"])
-        self.assertEqual(report["outcome"], "take_accepted_unconfirmed")
+        self.assertEqual(report["outcome"], "max_cycles")
         ops = tr.ops()
         self.assertEqual(ops.count("cbtake"), 1)
-        self.assertEqual(ops.count("transport"), 0)
-        self.assertNotIn("autostate", ops)
+        self.assertIn("transport", ops)
+        self.assertNotIn("questfinish", ops)
         self.assertEqual(r.attempts.data["take"]["1"]["status"], "accepted_unconfirmed")
         self.assertEqual(report["taken"], [])
+        self.assertEqual(len(report["takeUnconfirmed"]), 1)
 
     def test_v_held_and_tried_candidates_skipped_then_hunt(self):
         w = World(map_id=31, quests=[
@@ -1266,7 +1353,7 @@ class AutoEnableTests(LoopTestBase):
         self.assertEqual(hunt[0]["autoAfterEnable"], {"auto": True, "autoKnown": True})
         self.assertEqual(report["outcome"], "max_cycles")
         # read-only observe/autostate + cbinit only, no teleport/move/finish/take
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
         self.assertEqual([c.get("op") for c in tr.calls].count("autostate"), 3)  # initial read + post-enable confirm + next cycle read
         self.assertFalse(any(c.get("op") in ("transport", "move", "questfinish", "cbtake") for c in tr.calls))
 
@@ -1305,7 +1392,9 @@ class AutoEnableTests(LoopTestBase):
             r, tr, ft = self.make(w, sub="z3_%d" % i)
             report = self.run_loop(r, ft, max_cycles=2, enable_auto=enable, log_path=self.tmp / ("z3_%d" % i) / "loop.json")
             self.assertEqual(calls["n"], 0, auto)
-            self.assertEqual(report["outcome"], "auto_battle_not_enabled", auto)
+            # Unknown auto state only waits; the bounded run ends on max_cycles.
+            self.assertEqual(report["outcome"], "max_cycles", auto)
+            self.assertFalse(report["ok"], auto)
             self.assertFalse(any(c.get("op") in ("transport", "move", "questfinish", "cbtake") for c in tr.calls), auto)
 
     def test_z4_enable_called_but_still_off_stops_after_bounded_retries(self):
@@ -1333,13 +1422,14 @@ class AutoEnableTests(LoopTestBase):
         report = self.run_loop(r, ft, max_cycles=5, enable_auto=bad_enable)
         self.assertFalse(report["ok"])
         self.assertEqual(report["outcome"], "auto_enable_failed")
-        self.assertEqual(calls["n"], 1)
+        # Bounded retries (auto_enable_retries=3 default), never a storm.
+        self.assertEqual(calls["n"], 3)
         hunt = [t for t in report["ticks"] if t["phase"] == "hunt"]
         self.assertEqual(hunt[-1]["action"], "auto_enable_failed")
         self.assertEqual(hunt[-1]["autoCall"].get("called"), False)
         self.assertEqual(hunt[-1]["autoCall"].get("outcome"), "auto_enable_exception")
         self.assertIn("RuntimeError", hunt[-1]["autoCall"].get("reason"))
-        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate"})
+        self.assertEqual(set(tr.ops()), {"observe", "cbinit", "autostate", "cbflagcount"})
 
     def test_z6_enable_refused_reports_failure(self):
         w = self._wild_world(map_id=16)
@@ -1352,7 +1442,7 @@ class AutoEnableTests(LoopTestBase):
         report = self.run_loop(r, ft, max_cycles=5, enable_auto=refused)
         self.assertEqual(report["outcome"], "auto_enable_failed")
         self.assertFalse(report["ok"])
-        self.assertEqual(calls["n"], 1)
+        self.assertEqual(calls["n"], 3)
         self.assertIn("not_in_battle_or_wild", report["lastError"])
 
     def test_z7_default_factory_uses_official_entry_and_confirms_auto_true(self):

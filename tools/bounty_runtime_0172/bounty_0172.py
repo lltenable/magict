@@ -15,6 +15,7 @@ free timed pass is present. No gold/currency item is ever spent by this adapter.
 """
 from __future__ import annotations
 import argparse
+import copy
 import json
 import re
 import sys
@@ -30,6 +31,7 @@ RT = HERE / "js" / "moli_q0172_runtime.js"
 FIN = HERE / "js" / "moli_q0172_finish.js"
 TRANS = HERE / "js" / "moli_q0172_transport.js"
 BOARD = HERE / "js" / "moli_q0172_board.js"
+FLAGS = HERE / "js" / "moli_q0172_flags.js"
 AUTOSTART = HERE / "js" / "moli_q0172_autostart.js"
 REAL_RUNS = Path(r"D:/harness工作区/bounty-eb59/runs")
 
@@ -106,6 +108,8 @@ class Frida0172(bh.FridaTransport):
             return self._invoke_with_template(TRANS, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
         if cmd.get("op") in ("cbinit", "cbtake"):
             return self._invoke_with_template(BOARD, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
+        if cmd.get("op") in ("cbflag", "cbflagcount"):
+            return self._invoke_with_template(FLAGS, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
         if cmd.get("op") == "autostart":
             return self._invoke_with_template(AUTOSTART, cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
         return super().invoke(cmd, poll_timeout=poll_timeout, allow_pending=allow_pending)
@@ -126,11 +130,112 @@ class Frida0172(bh.FridaTransport):
             self.template = saved
 
 
+class Ledger0172(bh.AttemptStore):
+    """AttemptStore that also loads/persists the official flag-refresh bucket 'flag'.
+
+    The accepted upstream AttemptStore only knows 'take' and 'finish'; its on-disk format
+    is a JSON object keyed by bucket. Subclassing here keeps bounty_host.py untouched and
+    keeps existing take/finish records byte-compatible: this class only adds a third
+    bucket. Old ledgers without 'flag' load as {'take':..., 'finish':..., 'flag':{}}.
+    """
+
+    def __init__(self, path, log_dir=None):
+        super().__init__(path, log_dir=log_dir)
+        self.data.setdefault("flag", {})
+        if self.data.get("_load_error"):
+            return
+        try:
+            if self.path.exists():
+                j = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(j, dict) and isinstance(j.get("flag"), dict):
+                    self.data["flag"] = dict(j["flag"])
+                if isinstance(j, dict) and isinstance(j.get("archive"), dict):
+                    self.data["archive"] = copy.deepcopy(j["archive"])
+        except Exception:
+            pass
+
+    def archive_finish_cycle(self, qid, reason="new_cycle_after_retake"):
+        """Move the current finish record of qid into archive (new retake cycle).
+
+        The old record is deep-copied with every field intact, plus archivedAt and
+        archiveReason, appended to data['archive']['finish'][qid], then removed from
+        the live finish bucket so the next official finish claims a fresh action id.
+        """
+        if self.data.get("_load_error"):
+            return None
+        k = str(qid)
+        bucket = self.data.get("finish")
+        if not isinstance(bucket, dict) or k not in bucket:
+            return None
+        old = bucket.get(k)
+        arch = self.data.setdefault("archive", {})
+        if not isinstance(arch, dict):
+            arch = {}
+            self.data["archive"] = arch
+        fin = arch.setdefault("finish", {})
+        if not isinstance(fin, dict):
+            fin = {}
+            arch["finish"] = fin
+        lst = fin.get(k)
+        if not isinstance(lst, list):
+            lst = []
+            fin[k] = lst
+        now = bh.now_iso()
+        entry = copy.deepcopy(old) if isinstance(old, dict) else {"value": copy.deepcopy(old)}
+        entry["archivedAt"] = now
+        entry["archiveReason"] = reason
+        lst.append(entry)
+        del bucket[k]
+        bh.atomic_write(self.path, self.data)
+        return {"ok": True, "qid": qid, "archivedActionId": old.get("action_id") if isinstance(old, dict) else None,
+                "archivedStatus": old.get("status") if isinstance(old, dict) else None,
+                "archivedAt": now, "archiveReason": reason, "archivedCount": len(lst)}
+
+    def archive_take_offer(self, key, reason="new_offer_same_key"):
+        """Move a prior take[key] record into archive.take[key] before a new offer.
+
+        The board reuses small numeric keys across refreshes for different qids.
+        Only when the incoming qid differs from the archived record's qid is this
+        called; every old field is preserved plus archivedAt/archiveReason.
+        """
+        if self.data.get("_load_error"):
+            return None
+        k = str(key)
+        bucket = self.data.get("take")
+        if not isinstance(bucket, dict) or k not in bucket:
+            return None
+        old = bucket.get(k)
+        arch = self.data.setdefault("archive", {})
+        if not isinstance(arch, dict):
+            arch = {}
+            self.data["archive"] = arch
+        tk = arch.setdefault("take", {})
+        if not isinstance(tk, dict):
+            tk = {}
+            arch["take"] = tk
+        lst = tk.get(k)
+        if not isinstance(lst, list):
+            lst = []
+            tk[k] = lst
+        now = bh.now_iso()
+        entry = copy.deepcopy(old) if isinstance(old, dict) else {"value": copy.deepcopy(old)}
+        entry["archivedAt"] = now
+        entry["archiveReason"] = reason
+        lst.append(entry)
+        del bucket[k]
+        bh.atomic_write(self.path, self.data)
+        return {"ok": True, "key": k, "qid": old.get("qid") if isinstance(old, dict) else None,
+                "archivedActionId": old.get("action_id") if isinstance(old, dict) else None,
+                "archivedStatus": old.get("status") if isinstance(old, dict) else None,
+                "archivedAt": now, "archiveReason": reason, "archivedCount": len(lst)}
+
+
 def make_runner(pid: int, runs_dir=REAL_RUNS, rpc_timeout: float = 10.0, submit_gap_min=2.0, submit_gap_max=3.0):
     tr = Frida0172(pid, runs_dir=Path(runs_dir), template=RT, persistent=True, rpc_timeout=rpc_timeout)
     tr.official_finish_template = str(FIN)
     r = bh.BountyRunner(tr, runs_dir=Path(runs_dir), rpc_timeout=rpc_timeout,
                         submit_gap_min=submit_gap_min, submit_gap_max=submit_gap_max)
+    r.attempts = Ledger0172(Path(runs_dir) / "bounty_attempts.json", log_dir=Path(runs_dir))
     return r, tr
 
 

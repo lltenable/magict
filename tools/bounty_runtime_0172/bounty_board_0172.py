@@ -40,8 +40,21 @@ import bounty_host as bh
 MAX_ID = 9007199254740991  # 2**53 - 1, shared upper bound for key and qid
 KEY_RE = re.compile(r"[0-9]{1,16}")
 ACTION_RE = re.compile(r"t_[A-Za-z0-9_-]{1,60}")
+FLAG_ACTION_RE = re.compile(r"r_[A-Za-z0-9_-]{1,60}")
 ALLOWED_KINDS = frozenset((1, 2))
 SAFE_STATE = 102
+# ITEM_CALLBOARD=[731,1330,1331,1332,1333,1335] indexed by refresh color k=0..5
+# (callBoard.js refreshPlan -> game.ask('initCBByItem',[k])). k=3 is the blue flag.
+CALLBOARD_FLAGS = {0: 731, 1: 1330, 2: 1331, 3: 1332, 4: 1333, 5: 1335}
+DEFAULT_FLAG_COLOR = 3
+DEFAULT_FLAG_TEMPLATE = 1332
+
+
+def flag_item_for(k):
+    """Blue/white/green/.../orange flag template id for color index k, or None."""
+    if not _is_int(k) or k not in CALLBOARD_FLAGS:
+        return None
+    return CALLBOARD_FLAGS[k]
 
 
 def _reason(v, default):
@@ -288,6 +301,11 @@ class Board0172:
             out["reason"] = "bad_result"
             return out
         out["raw"] = v
+        self._apply_reply(v, out, "initCB_failed")
+        return out
+
+    @staticmethod
+    def _apply_reply(v, out, default_reason):
         s = v.get("s")
         out["s"] = s if isinstance(s, str) else None
         if s == "resolved":
@@ -318,7 +336,128 @@ class Board0172:
         if s == "pending":
             out["reason"] = "pending_timeout"
         else:
-            out["reason"] = _reason(v, "initCB_failed")
+            out["reason"] = _reason(v, default_reason)
+        return out
+
+    def flag_count(self, k=DEFAULT_FLAG_COLOR, poll_timeout=10.0):
+        """Read-only bag count of the colored call-board flag: itemNum(29, ITEM_CALLBOARD[k]).
+
+        Uses op=cbflagcount, which never calls g.ask and never touches the refresh
+        cache. Lets callers decide whether a refresh is possible BEFORE claiming an
+        action id / writing the attempts ledger. Returns {ok, known, count, itemId,
+        k, s, reason, raw}; ok is True only for a real non-negative numeric count.
+        """
+        expected_item = CALLBOARD_FLAGS.get(k) if _is_int(k) else None
+        out = {"ok": False, "known": False, "count": None, "itemId": expected_item,
+               "k": k, "s": None, "reason": None, "raw": None}
+        if expected_item is None:
+            out["reason"] = "bad_k"
+            return out
+        pt = _valid_timeout(poll_timeout)
+        if pt is None:
+            out["reason"] = "bad_poll_timeout"
+            return out
+        deadline = time.monotonic() + pt
+        while True:
+            v, err = self._invoke({"op": "cbflagcount", "k": k}, pt)
+            if err or not isinstance(v, dict) or v.get("s") != "unknown":
+                break
+            if v.get("r") not in ("no_mc", "no_active", "not_world", "no_game") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+        if err:
+            out["reason"] = err
+            return out
+        if not isinstance(v, dict):
+            out["reason"] = "bad_result"
+            return out
+        out["raw"] = v
+        s = v.get("s")
+        out["s"] = s if isinstance(s, str) else None
+        if s == "refused":
+            r = v.get("r")
+            out["reason"] = r if isinstance(r, str) and r else "refused"
+            return out
+        if s != "ok":
+            out["reason"] = _reason(v, "flag_count_failed")
+            return out
+        if _is_int(v.get("itemId")) and v.get("itemId") > 0:
+            out["itemId"] = v.get("itemId")
+        cnt = _num_or_none(v.get("flagCount"))
+        if v.get("known") is True and cnt is not None and cnt >= 0:
+            out.update({"ok": True, "known": True, "count": cnt})
+        else:
+            r = v.get("r")
+            out["reason"] = r if isinstance(r, str) and r else "flag_count_unknown"
+        return out
+
+    def refresh(self, k=DEFAULT_FLAG_COLOR, action_id=None, poll_timeout=10.0, flag_template_id=None):
+        """Official `game.ask('initCBByItem',[k])`: refresh the call board with a colored flag.
+
+        k is the color index 0..5 of ITEM_CALLBOARD (3 = blue 东玄令旗, template 1332).
+        This CONSUMES one flag of that color on the server; callers own the action id,
+        the attempts ledger entry (claim before send) and the usage log. No retry is
+        ever performed here: the template caches by action_id, so re-invoking with the
+        same id only re-reads the pending promise's result and never sends twice.
+
+        Returns dict with: ok (only when s==resolved and f is True), f, s, items
+        (normalized new candidates), skipped, reasons, n, t, info, reason, id, k,
+        itemId (expected flag template id), flagBefore, flagAfter, consumed, raw.
+        """
+        expected_item = CALLBOARD_FLAGS.get(k) if _is_int(k) else None
+        out = {"ok": False, "f": None, "items": [], "skipped": [], "reasons": [],
+               "n": None, "t": None, "info": None, "s": None, "reason": None,
+               "id": action_id if isinstance(action_id, str) else None, "raw": None,
+               "k": k, "itemId": expected_item if expected_item is not None else flag_template_id,
+               "flagBefore": None, "flagAfter": None, "consumed": None}
+        if expected_item is None:
+            out["reason"] = "bad_k"
+            out["reasons"].append("k:invalid")
+            out["id"] = None
+            return out
+        if action_id is None:
+            action_id = "r_" + uuid.uuid4().hex[:10]
+            out["id"] = action_id
+        if not isinstance(action_id, str) or FLAG_ACTION_RE.fullmatch(action_id) is None:
+            out["reason"] = "bad_action_id"
+            out["id"] = action_id[:80] if isinstance(action_id, str) else None
+            return out
+        pt = _valid_timeout(poll_timeout)
+        if pt is None:
+            out["reason"] = "bad_poll_timeout"
+            out["reasons"].append("poll_timeout:invalid")
+            out["id"] = None
+            return out
+        deadline = time.monotonic() + pt
+        while True:
+            v, err = self._invoke({"op": "cbflag", "k": k, "id": action_id}, pt)
+            if err or not isinstance(v, dict) or v.get("s") != "unknown":
+                break
+            if v.get("r") not in ("no_mc", "no_active", "not_world", "no_game") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+        if err:
+            out["reason"] = err
+            return out
+        if not isinstance(v, dict):
+            out["reason"] = "bad_result"
+            return out
+        out["raw"] = v
+        for key in ("flagBefore", "flagAfter", "consumed"):
+            out[key] = _num_or_none(v.get(key))
+        if _is_int(v.get("itemId")) and v.get("itemId") > 0:
+            out["itemId"] = v.get("itemId")
+        s = v.get("s")
+        if s == "refused":
+            out["s"] = "refused"
+            r = v.get("r")
+            out["reason"] = r if isinstance(r, str) and r else "refused"
+            fc = _num_or_none(v.get("flagCount"))
+            if fc is not None:
+                out["flagBefore"] = fc
+                out["flagAfter"] = fc
+            return out
+        self._apply_reply(v, out, "initCBByItem_failed")
         return out
 
     def take(self, key, qid, action_id, poll_timeout=10.0):

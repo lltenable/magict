@@ -507,16 +507,155 @@ def read_auto_state(transport, template_path=None):
     return raw
 
 
+def map_demand(plan):
+    """Per-map kill/loot demand derived from plan_hunt(byMap).
+
+    Returns entries sorted by (totalRemaining desc, mapId asc):
+      {mapId, mapName, totalRemaining, creatures:[{creatureId,name,remaining,tasks,sharedAcrossMaps}],
+       qids, sharedRemainingExcluded}
+
+    Semantics:
+      * plan_hunt already merged each creatureId across tasks with max(remaining), so a
+        creature shared by several tasks is counted ONCE in its map.
+      * A creature whose static maps span several maps (sharedAcrossMaps) is listed in
+        each of those maps by plan_hunt with the same remaining. Its remaining is a
+        single pool of kills to be done once, not once per map. To rank maps by real
+        work still owed we count it only on its first (lowest) mapId, and report the
+        excluded amount per map as sharedRemainingExcluded. The raw per-map sum stays
+        available as rawTotalRemaining.
+    """
+    if not isinstance(plan, dict):
+        return []
+    by_map = plan.get("byMap")
+    if not isinstance(by_map, list):
+        return []
+    rows = []
+    for entry in by_map:
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get("mapId")
+        if not _valid_map_id(mid):
+            continue
+        creatures = []
+        raw_total = 0.0
+        for c in entry.get("creatures") or []:
+            if not isinstance(c, dict):
+                continue
+            rem = _finite(c.get("remaining"))
+            if rem is None or rem <= 0:
+                continue
+            rem_out = _clean_num(rem)
+            row = {
+                "creatureId": c.get("creatureId"),
+                "name": c.get("name"),
+                "remaining": rem_out,
+                "tasks": list(c.get("tasks") or []),
+            }
+            if c.get("sharedAcrossMaps") is True:
+                row["sharedAcrossMaps"] = True
+            creatures.append(row)
+            raw_total += rem
+        creatures.sort(key=lambda c: (_as_int(c.get("creatureId")) or 0, str(c.get("name"))))
+        rows.append({
+            "mapId": mid,
+            "mapName": entry.get("mapName"),
+            "creatures": creatures,
+            "qids": list(entry.get("qids") or []),
+            "rawTotalRemaining": _clean_num(raw_total),
+        })
+    # Attribute each shared-across-maps creature pool to its first mapId only.
+    claimed_shared = {}
+    for row in sorted(rows, key=lambda r: r["mapId"]):
+        for c in row["creatures"]:
+            if c.get("sharedAcrossMaps") is True:
+                cid = _as_int(c.get("creatureId"))
+                if cid is not None and cid not in claimed_shared:
+                    claimed_shared[cid] = row["mapId"]
+    out = []
+    for row in rows:
+        total = 0.0
+        excluded = 0.0
+        counted = []
+        for c in row["creatures"]:
+            rem = _finite(c.get("remaining")) or 0
+            cid = _as_int(c.get("creatureId"))
+            if c.get("sharedAcrossMaps") is True and cid is not None and claimed_shared.get(cid) != row["mapId"]:
+                excluded += rem
+                continue
+            total += rem
+            counted.append(c)
+        row["creatures"] = counted
+        row["totalRemaining"] = _clean_num(total)
+        row["sharedRemainingExcluded"] = _clean_num(excluded)
+        out.append(row)
+    out.sort(key=lambda r: (-r["totalRemaining"], r["mapId"]))
+    for i, row in enumerate(out):
+        row["rank"] = i + 1
+    return out
+
+
+def order_hunt_maps(plan, cur_map=None):
+    """Dynamic teleport/hunt order: map total demand descending, ties by mapId ascending.
+
+    cur_map is recorded as rank context only; callers that want to stay on the current
+    map first use pick_next_map(plan, cur_map). Pure function, never raises.
+    """
+    demand = map_demand(plan)
+    ordered = []
+    for row in demand:
+        item = {"mapId": row["mapId"], "mapName": row["mapName"], "totalRemaining": row["totalRemaining"],
+                "rawTotalRemaining": row["rawTotalRemaining"], "qids": list(row["qids"]),
+                "creatures": [dict(c) for c in row["creatures"]], "rank": row["rank"]}
+        if row["sharedRemainingExcluded"]:
+            item["sharedRemainingExcluded"] = row["sharedRemainingExcluded"]
+        if cur_map is not None and row["mapId"] == cur_map:
+            item["isCurrent"] = True
+        ordered.append(item)
+    return ordered
+
+
+def pick_next_map(plan, cur_map):
+    """Return the next hunt map id, or None to stay on the current map.
+
+    Order is dynamic: byMap demand sum descending, ties broken by ascending mapId
+    (see map_demand/order_hunt_maps). If the current map still has remaining>0
+    targets it is in byMap, so keep fighting there (None); otherwise go to the
+    highest-demand map. Pure function; accepts a plan dict or an ordered list.
+    """
+    if isinstance(plan, dict):
+        demand = map_demand(plan)
+    elif isinstance(plan, list):
+        demand = [r for r in plan if isinstance(r, dict) and _valid_map_id(r.get("mapId"))]
+    else:
+        return None
+    if not demand:
+        return None
+    ids = [r["mapId"] for r in demand]
+    if cur_map in ids:
+        return None
+    return ids[0]
+
+
+def _valid_map_id(mid):
+    return isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
+
+
 def hunt_summary_for_log(plan):
     """Compact JSON-friendly summary for host logs (no side effects)."""
     if not isinstance(plan, dict):
         return {"ok": False, "reasons": ["invalid_plan"]}
+    demand = map_demand(plan)
     return {
         "ok": plan.get("ok") is True,
         "readyQids": list(plan.get("readyQids") or []),
         "activeQids": list(plan.get("activeQids") or []),
         "captureQids": list(plan.get("captureQids") or []),
         "allActiveDone": plan.get("allActiveDone") is True,
+        "mapTotals": [
+            {"mapId": r["mapId"], "mapName": r["mapName"], "totalRemaining": r["totalRemaining"],
+             "rawTotalRemaining": r["rawTotalRemaining"], "rank": r["rank"]}
+            for r in demand
+        ],
         "byMap": [
             {
                 "mapId": entry.get("mapId"),
