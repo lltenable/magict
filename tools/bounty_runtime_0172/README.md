@@ -250,3 +250,44 @@ kind3 捕捉单独或混合永不接取/交付/追踪；未知/空/字符串 kin
 - `--deliver-batch-wait-seconds` 仍为 0：小批量只能靠“无目标/无候选”强制交付，长时间凑不满 6 条会一直不交（实测可接受，但未设时间兜底）。
 - unknown 宽限只经离线验证，未遇真实 worker/场景瞬时故障。
 - 多角色多开与 WinForms 中控未开始；奖励选择 `data.at===2`、收集类 kind1 仍未实机。
+
+## 多账号运行（2026-12-19 试跑）
+
+> 本节是 2026-12-19 下午双客户端试跑后的运行约定。多账号目前只是**顺序试跑**，尚不支持两个 loop 同时运行；真实过程与完整数据见 [开发日志.md](../../docs/开发日志.md) 同时间节与 [自动悬赏交接.md](../../docs/自动悬赏交接.md)。
+
+### 目录与多开
+
+- 多个客户端可以共用同一份 `D:\game\magicgame\MCGame-windows\MCGame.exe`，多开不需要多份安装目录：当天 PID 20416 `trrrgts`（charId 33540）与 PID 16624 `adasrfwa`（charId 33541）路径相同。
+- 每账号单独一个 runs 目录：`--runs-dir D:/harness工作区/bounty-eb59/runs/acct_<角色>/`。该目录下各自持有 `bounty_attempts.json`（账本）、`loop_live_state.json`（状态）、`loop.pid`/`loop.out`/日志、`loop.stop`（停止标记）；`loop.stop` 按目录独立，不会影响另一账号。
+- 当天目录：`runs/acct_trrrgts/` 由原 `runs/bounty_attempts.json` 复制而来，延续 `trrrgts` 的真实历史；`runs/acct_adasrfwa/` 为全新空账本。原真实账本 `runs/bounty_attempts.json` 未被改写。
+
+### 当前并发限制：同一时刻只跑一个 loop
+
+- 同一 Windows 用户下多个 `MCGame` 客户端共用 `%LOCALAPPDATA%\MCGame\moli-bounty-result.json` 作为模板结果文件（`FridaTransport`/`frida_host_worker` 也读同一路径）。两个 loop 同时跑会互相覆盖或串读结果。
+- 因此**当前同一时刻只跑一个 loop**；当天是顺序测：先 A，写 A 的 `loop.stop` 优雅停止后再起 B。
+- 并发多账号前必须先改：给每个 PID 分配独立结果文件名（模板写入路径 + host/worker 的 `out_fragment` 按 pid 区分），或加跨进程互斥锁。此项未修。
+
+### 账号 A 示例与结果摘要（PID 20416 `trrrgts`）
+
+```powershell
+D:/python/python.exe D:/Git/11/magict/tools/bounty_runtime_0172/bounty_loop_0172.py --pid 20416 --runs-dir D:/harness工作区/bounty-eb59/runs/acct_trrrgts --poll-interval 1.0 --npc-distance 50 --deliver-batch-min 6 --log D:/harness工作区/bounty-eb59/runs/acct_trrrgts/loop_A.json
+# 停止：写该账号目录自己的停止标记
+New-Item -ItemType File D:/harness工作区/bounty-eb59/runs/acct_trrrgts/loop.stop
+# 状态：D:/harness工作区/bounty-eb59/runs/acct_trrrgts/loop_live_state.json
+```
+
+- 常驻循环 PID 19856；按旧账本轮次判定可交 `[1419,1422,1424,1425,1435,1441]`，1429 为 `blocked_prior_attempt`（未重试）。
+- 14:31:30–14:31:44 连续交付 6 条 `success`：1419→`f_35c280aa9e`、1422→`f_28287738c5`、1424→`f_3a580e2e8a`、1425→`f_7a8e3ad9aa`、1435→`f_3808293d14`、1441→`f_d23085d2fb`。
+- 接取 22 条（`takenCount=22`，`active=22`），随后在 map35 狩猎（`auto=true`，`autoPlayed=1`）。
+- 写 `acct_trrrgts/loop.stop` 后优雅停止：`outcome=stopped_by_user`，`cycles=52`，`deliveredCount=6`，`takenCount=22`，日志保存为 `acct_trrrgts/loop_A.json`。
+- 运行中 `lastError` 曾记 `board_error:empty_reply`（悬赏板 `initCB` 偶发空回执），非致命，未导致停止。
+- 同批只读核验：仅对 `trrrgts` 用官方 `initCBByItem([3])` 走临时账本，两次回执 `f:true`，读数 1863→1863（consumed 0，第一次未扣旗）→1862（consumed 1）；之后 `trrrgts` 蓝旗 1862、金币 248,317,322、点券 4,226,607，`adasrfwa` 蓝旗仍 2993、金币 248,291,046、点券 2,112,803，均未因另一账号刷新而变化，金币两边都未动。
+
+### 账号 B 的 `transport_error` 记录（PID 16624 `adasrfwa`，未完成）
+
+- 用全新 `runs/acct_adasrfwa/` 启动循环 PID 22140；客户端 PID 16624 在启动后消失（用户可能关闭或重开客户端），循环报 `status_not_ready:observe_exception:TransportError:persistent_target_unavailable:process PID not found (pid=16624)`。
+- B 的账本 `runs/acct_adasrfwa/bounty_attempts.json` 留下 4 条 finish `transport_error`（`no_raw_response`）：1428→`f_56374e69a9` 14:34:00、1430→`f_a8e45ceb44` 14:34:02、1435→`f_3a8ce36285` 14:34:05、1436→`f_dec13e9aa4` 14:34:08。
+- 这 4 条 `serverReceived=false`、`flagConfirmed=false`：不能确定服务端是否收到，按规则**不自动重发**，也不要手改成 success。take 桶为空、flag 桶为空。后续重登后是否允许受控处理这 4 条，需人工明确决定。
+- 之后终止了挂在已死 PID 上的循环 22140，并清理残留的指向 16624 的 `frida_host_worker`。B 的测试未完成。
+- 约 14:45 检查已无 `MCGame.exe`、`bounty_loop`、`frida_host_worker` 在跑；当前无游戏、无循环运行。PID 必须先动态查当前 `MCGame.exe`，不要复用本节旧值。
+- 后续顺序：重登客户端后续测 B → 结果文件按 PID 隔离（或互斥锁）→ 才并行多账号；WinForms 中控与多进程 launcher 尚未开工。
